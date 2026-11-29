@@ -133,9 +133,10 @@ class FakeDb:
             elif table == "farm_water_outlook_summary":
                 self.summary[r["farm_id"]] = r
 
-    def put_status(self, farm_id, done_at, result, error, calc_version):
+    def put_status(self, farm_id, done_at, result, error, calc_version, curve=None):
         self.st.setdefault(farm_id, dict(farm_id=farm_id, requested_at=None, recalc_from=None))
         self.st[farm_id].update(done_at=done_at, result=result, error=error, calc_version=calc_version)
+        self.st[farm_id].update(curve or {})  # 받은 열만 고친다
 
     def delete_daily(self, farm_id, dates):
         gone = [k for k in self.daily if k[0] == farm_id and k[1] in set(dates)]

@@ -9,6 +9,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from croplib_dp.core.farm_water import CURVE_COLS
+
 CONTRACT_VERSION = "v1.5"
 # etc_only: 시설 재배 공개 조건의 작기 안(판정 없이 "쓰는 물"만, Dr 열은 비움, 이슈 #128·계약 v2.1)
 STATUS = ("need", "caution", "normal", "wet", "dormant", "etc_only")
@@ -16,6 +18,8 @@ SOIL_WATER_STATUS = ("winter", "pool", "ample", "fair", "dry", "very_dry")
 # 하루 강수량 상한(mm). 국내 일강수 최고 기록은 870.5 mm(2002-08-31 강릉)이고, 2026-08-17 294 거제에서도
 # 하루 654.3 mm 가 실제로 관측됐다(옛 상한 500 mm 에 걸려 소급이 막힘). 결정 0027.
 DAILY_RAIN_MAX_MM = 1000
+# 작물계수 범위. 물수지 줄의 kc 와 농장 물 계수 곡선의 꼭짓점이 같이 쓴다.
+KC_RANGE = (0, 1.5)
 
 
 @dataclass(frozen=True)
@@ -115,7 +119,7 @@ SPECS: dict[str, TableSpec] = {
         ),
         required=("scenario_id", "date", "eto_src", "irr_net_mm", "status", "filled", "calc_version"),
         ranges={
-            "kc": (0, 1.5),
+            "kc": KC_RANGE,
             "eto_mm": (0, 15),
             "etc_mm": (0, 25),
             "rain_mm": (0, DAILY_RAIN_MAX_MM),
@@ -287,7 +291,7 @@ SPECS["farm_water_daily"] = TableSpec(
     ),
     required=("farm_id", "date", "eto_src", "irr_l", "irr_net_mm", "status", "filled", "calc_version"),
     ranges={
-        "kc": (0, 1.5),
+        "kc": KC_RANGE,
         "eto_mm": (0, 15),
         "etc_mm": (0, 25),
         "rain_mm": (0, DAILY_RAIN_MAX_MM),
@@ -301,6 +305,13 @@ SPECS["farm_water_daily"] = TableSpec(
     },
     enums={"eto_src": ("관측", "예보", "없음"), "status": STATUS},
     key=("farm_id", "date"),
+)
+# farm_calc_status 중 이 저장소가 쓰는 물 계수 곡선 열(CropMon v2.6, 이슈 #141). 모두 비어 있어도 된다.
+SPECS["farm_calc_status.curve"] = TableSpec(
+    columns=CURVE_COLS,
+    required=(),
+    ranges={"kc_ini": KC_RANGE, "kc_mid_adj": KC_RANGE, "kc_end_adj": KC_RANGE},
+    enums={"kc_mid_final": (True, False, None), "kc_end_final": (True, False, None)},
 )
 SPECS["farm_water_outlook"] = TableSpec(
     columns=(

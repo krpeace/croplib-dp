@@ -33,9 +33,11 @@ from croplib_dp.core import CALC_VERSION
 from croplib_dp.core.farm_water import (
     current_season,
     daily_logs,
+    empty_curve,
     farm_outlook,
     first_record,
     irrigation_efficiency,
+    kc_curve,
     num,
     rebuild_ft,
     season_last_day,
@@ -279,6 +281,7 @@ class FarmOut:
     run_id: Any = None
     warn: str = ""
     cur_span: tuple[dt.date, dt.date] | None = None
+    curve: dict = field(default_factory=empty_curve)  # 지금 작기의 물 계수 곡선(없으면 모두 빈칸)
 
 
 def calc_farm(
@@ -322,12 +325,12 @@ def calc_farm(
         # 지금 줄만 확인한다: 지난 줄은 sync_farm_seasons 가 다시 맞추지 않는다(옛 끝이 남거나 잘린다)
         if s is cur and season_last_day(crop0) != to_date(s["end_date"]):
             raise FarmError("작기 끝 날짜가 단계 일수와 다름")
-        crop = adjust_crop(
-            crop0,
-            stage_climate([w for w in weather if w["date"] >= crop0.season_start], crop0),
-            crop_height(d, scen),
-        )
+        climate = stage_climate([w for w in weather if w["date"] >= crop0.season_start], crop0)
+        crop = adjust_crop(crop0, climate, crop_height(d, scen))
         sd, ed = to_date(s["start_date"]), to_date(s["end_date"])
+        if s is cur and sd <= today:  # 아래 물수지 · 전망이 쓰는 것과 같은 Kc
+            curve = dict(kc_curve(crop, climate, today), curve_farm_season_id=s["farm_season_id"])
+            out.curve = {k: _clean(v) for k, v in curve.items()}
         prot = _protected(d, s["season_type_id"])
         soil = _soil(d, farm, s["crop_id"], settings, ea)
         # 예보표의 ETc 는 이 작기의 Kc 로 만든다(지난 작기 마감에는 채움에 쓰는 ETo 만 필요하다)
@@ -392,6 +395,7 @@ def _outlook(out, farm, d, inp, stn, today, s, crop, soil, prot, rows, logs_seas
 
 def check_out(out: FarmOut) -> None:
     probs = check_rows("farm_water_daily", out.daily) + check_rows("farm_water_outlook", out.outlook)
+    probs += check_rows("farm_calc_status.curve", [out.curve])
     if out.summary is not None:
         probs += check_rows("farm_water_outlook_summary", [out.summary])
     if probs:
@@ -502,7 +506,8 @@ def run(
                     res.n_outlook_warn += 1
             if write:
                 _write_farm(db, farm, seasons, out, existing_by.get(fid, []), res)
-                _put_status(db, fid, done_at, "ok", None, res)
+                # 곡선은 성공한 회차만 같은 요청에 싣는다. 실패 회차는 열을 보내지 않아 지난 값이 남는다
+                _put_status(db, fid, done_at, "ok", None, res, out.curve)
             else:
                 res.daily_rows += len(out.daily)
             if farm["crop_id"] != "common":
@@ -522,11 +527,17 @@ def run(
 
 
 def _put_status(
-    db: FarmDb, farm_id: str, done_at: str, result: str, error: str | None, res: FarmCalcResult
+    db: FarmDb,
+    farm_id: str,
+    done_at: str,
+    result: str,
+    error: str | None,
+    res: FarmCalcResult,
+    curve: dict | None = None,
 ) -> None:
     """계산 상태를 쓴다. 쓰지 못해도 다른 농장은 계속하고, 그 일은 요약에 남긴다(그 농장은 다음 실행이 다시 잡는다)."""
     try:
-        db.put_status(farm_id, done_at, result, error, CALC_VERSION)
+        db.put_status(farm_id, done_at, result, error, CALC_VERSION, curve)
     except Exception:
         res.n_status_fail += 1
 

@@ -22,6 +22,7 @@ import pandas as pd
 from croplib_dp.core import CALC_VERSION
 from croplib_dp.core.fao56 import wb_step
 from croplib_dp.core.forecast_daily import error_kind
+from croplib_dp.core.kc import StageClimate, stage_windows
 from croplib_dp.core.outlook import (
     _start_status,
     lag_days_without_forecast,
@@ -87,6 +88,46 @@ def with_stage_days(crop: CropParams, settings: Mapping) -> CropParams:
 def season_last_day(crop: CropParams) -> dt.date:
     """작기 마지막 날(끝 포함) = 시작일 + 네 단계 일수 합 - 1"""
     return crop.season_start + dt.timedelta(days=crop.l_ini + crop.l_dev + crop.l_mid + crop.l_late - 1)
+
+
+# ── 물 계수 곡선 (CropMon v2.6, 이슈 #141) ─────────────────────────────────
+# farm_calc_status 의 곡선 열: 꼭짓점 3 · 확정 2 · 경계 4 · 어느 작기 줄의 것인지
+CURVE_COLS = (
+    "kc_ini",
+    "kc_mid_adj",
+    "kc_end_adj",
+    "kc_mid_final",
+    "kc_end_final",
+    "dev_start",
+    "mid_start",
+    "late_start",
+    "season_end",
+    "curve_farm_season_id",
+)
+
+
+def empty_curve() -> dict:
+    """지금 곡선이 없을 때(작물 공통 · 작기 밖 · 시작 전) 보내는 값: 모든 칸 빈칸"""
+    return {c: None for c in CURVE_COLS}
+
+
+def kc_curve(crop: CropParams, climate: StageClimate, today: dt.date) -> dict:
+    """지금 작기의 곡선 값(`curve_farm_season_id` 는 쓰는 쪽이 붙인다). crop 은 물수지가 쓴 보정 후 Kc 이고
+    climate 는 그 보정에 쓴 단계 평균이다 — 새로 계산하지 않는다.
+    확정(`*_final`): 그 단계의 끝 날이 어제 이전이고 풍속 · 최저습도 평균이 둘 다 있을 때(각각 MIN_DAYS 일
+    이상일 때만 값이 생긴다). `n_mid` · `n_end` 는 풍속 날 수만 세므로 그것으로 정하지 않는다."""
+    (mid_start, mid_end), (late_start, late_end) = stage_windows(crop)
+    return dict(
+        kc_ini=crop.kc_ini,
+        kc_mid_adj=crop.kc_mid,
+        kc_end_adj=crop.kc_end,
+        kc_mid_final=mid_end < today and climate.u2_mid is not None and climate.rh_mid is not None,
+        kc_end_final=late_end < today and climate.u2_end is not None and climate.rh_end is not None,
+        dev_start=crop.season_start + dt.timedelta(days=crop.l_ini),
+        mid_start=mid_start,
+        late_start=late_start,
+        season_end=season_last_day(crop),
+    )
 
 
 # ── 작기 고르기 ──────────────────────────────────────────────────────────────

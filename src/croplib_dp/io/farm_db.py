@@ -3,7 +3,7 @@
 서버 키(SUPABASE_SERVICE_ROLE_KEY)로 읽고 쓴다. 이 키는 RLS 를 건너뛰므로 이 저장소의 수집기에서만 쓴다.
 - 읽기는 표마다 한 번(쪽 나눔)에 읽고 농장별로 나누는 것은 부르는 쪽이 한다(요청 수가 농장 수에 비례하지 않게).
   지점별 기상 · 회차 · 전망 줄은 지점마다 한 번.
-- 쓰기: 농장별 결과 표 세 개(upsert), 계산 상태(done_at · result · error · calc_version 만),
+- 쓰기: 농장별 결과 표 세 개(upsert), 계산 상태(done_at · result · error · calc_version, 성공이면 물 계수 곡선 열),
   줄 정리(삭제). **삭제 조건에는 늘 `farm_id=eq.<그 농장>`이 들어간다**(조건이 비면 예외 — 표 전체를 지우는 일이 없게).
 - 오류 문구에는 농장 줄 내용이 들어갈 수 있어 부르는 쪽이 짧은 말로 바꿔 쓴다(여기서는 그대로 올린다).
 """
@@ -16,6 +16,7 @@ import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from croplib_dp.core.farm_water import CURVE_COLS
 from croplib_dp.io.dictionaries import RestGet, read_pages, read_table, rest_get
 from croplib_dp.io.supabase_write import Request, SupabaseWriter, http_request
 
@@ -155,13 +156,22 @@ class FarmDb:
             self.w.upsert(table, rows, on_conflict=keys[table])
 
     def put_status(
-        self, farm_id: str, done_at: str, result: str, error: str | None, calc_version: str
+        self,
+        farm_id: str,
+        done_at: str,
+        result: str,
+        error: str | None,
+        calc_version: str,
+        curve: Mapping[str, Any] | None = None,
     ) -> None:
-        """farm_calc_status 의 done_at · result · error · calc_version 만 쓴다(requested_at · recalc_from 은 DB 트리거 몫)."""
-        self.upsert(
-            "farm_calc_status",
-            [dict(farm_id=farm_id, done_at=done_at, result=result, error=error, calc_version=calc_version)],
-        )
+        """farm_calc_status 의 done_at · result · error · calc_version 과, curve 를 주면 물 계수 곡선 열을 한 요청
+        한 줄로 쓴다. upsert(merge-duplicates)는 본문에 있는 열만 고치므로 curve 가 없으면 지난 곡선이 남는다.
+        requested_at · recalc_from 은 DB 트리거 몫이라 쓰지 않는다."""
+        extra = dict(curve or {})
+        if set(extra) - set(CURVE_COLS):
+            raise ValueError("물 계수 곡선 열이 아닌 값이 섞였습니다")
+        row = dict(farm_id=farm_id, done_at=done_at, result=result, error=error, calc_version=calc_version)
+        self.upsert("farm_calc_status", [row | extra])
 
     def _guard(self, farm_id: str, table: str) -> str:
         if table not in FARM_TABLES:
