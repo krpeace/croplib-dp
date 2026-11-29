@@ -212,7 +212,8 @@ class Inputs:
         self.runs_by_stn: dict[str, list[dict]] = defaultdict(list)
         for r in self.runs_all:
             self.runs_by_stn[str(r["stn_id"])].append(r)
-        self._weather: dict[str, list[dict]] = {}
+        self._weather: dict[str, tuple[dt.date, list[dict]]] = {}  # 지점 → (읽은 시작일, 줄)
+        self._plan: dict[str, dt.date] = {}  # 지점 → 이번 실행에 필요한 가장 이른 시작일
         self._src: dict[Any, list[dict]] = {}
         self._err_all = None
 
@@ -223,21 +224,32 @@ class Inputs:
             return max(fin)
         return _ts(self.db.latest_fetched(stn))
 
+    def plan_weather(self, starts: dict[str, dt.date]) -> None:
+        """지점별로 이번 실행에 필요한 가장 이른 시작일을 알려 둔다(지점마다 한 번만 읽으려고)."""
+        self._plan.update(starts)
+
     def weather(self, stn: str, start: dt.date) -> list[dict]:
-        if stn not in self._weather:
-            rows = self.db.weather(stn, start.isoformat())
-            self._weather[stn] = [
-                dict(
-                    date=to_date(r["date"]),
-                    eto_mm=num(r.get("eto_mm")),
-                    rain_mm=num(r.get("rain_mm")),
-                    filled=bool(r.get("filled")),
-                    u2_ms=num(r.get("u2_ms")),
-                    rh_min_pct=num(r.get("rh_min_pct")),
-                )
-                for r in rows
-            ]
-        return self._weather[stn]
+        """그 지점의 start 부터의 일 관측. 지점마다 한 번 읽어 나눠 쓰되, 읽은 시작일보다 이른 요청이 오면
+        다시 읽는다 — 앞부분이 잘린 관측을 돌려주지 않는다(이슈 #146)."""
+        kept = self._weather.get(stn)
+        if kept is None or start < kept[0]:
+            first = min(start, self._plan.get(stn, start))
+            rows = self.db.weather(stn, first.isoformat())
+            kept = self._weather[stn] = (
+                first,
+                [
+                    dict(
+                        date=to_date(r["date"]),
+                        eto_mm=num(r.get("eto_mm")),
+                        rain_mm=num(r.get("rain_mm")),
+                        filled=bool(r.get("filled")),
+                        u2_ms=num(r.get("u2_ms")),
+                        rh_min_pct=num(r.get("rh_min_pct")),
+                    )
+                    for r in rows
+                ],
+            )
+        return [w for w in kept[1] if w["date"] >= start]
 
     def prefetch_outlook(self, stations: set[str]) -> None:
         """필요한 지점들의 최근 회차 공개 전망 줄을 한꺼번에 읽는다"""
@@ -446,6 +458,21 @@ def select_farms(
     return out
 
 
+def weather_starts(
+    chosen: list[tuple[dict, bool]], seasons_by: dict[str, list[dict]], today: dt.date
+) -> dict[str, dt.date]:
+    """계산할 농장(작물 공통 제외)의 다시 계산할 작기 줄에서 지점별 가장 이른 시작일"""
+    out: dict[str, dt.date] = {}
+    for farm, _ in chosen:
+        if farm["crop_id"] == "common":
+            continue
+        stn = str(farm["stn_id"])
+        for s in seasons_to_calc(seasons_by.get(farm["farm_id"], []), today):
+            start = to_date(s["start_date"])
+            out[stn] = min(start, out.get(stn, start))
+    return out
+
+
 def run(
     db: FarmDb,
     d: Dictionaries,
@@ -484,6 +511,7 @@ def run(
         if r["farm_id"] in ids:
             logs_by[r["farm_id"]].append(r)
     inp.prefetch_outlook({str(f["stn_id"]) for f, _ in chosen if f["crop_id"] != "common"})
+    inp.plan_weather(weather_starts(chosen, seasons_by, today))
     existing_by: dict[str, list[dict]] = defaultdict(list)
     for r in db.existing_daily(sorted(ids)):
         existing_by[r["farm_id"]].append(r)
