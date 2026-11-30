@@ -1,10 +1,11 @@
-"""농장 계산의 DB 읽기 · 쓰기 (이슈 #131, 결정 0040).
+"""농장 계산의 DB 읽기 · 쓰기 (이슈 #131, 결정 0040. 물그릇 미리보기 표는 이슈 #150, 결정 0045).
 
 서버 키(SUPABASE_SERVICE_ROLE_KEY)로 읽고 쓴다. 이 키는 RLS 를 건너뛰므로 이 저장소의 수집기에서만 쓴다.
 - 읽기는 표마다 한 번(쪽 나눔)에 읽고 농장별로 나누는 것은 부르는 쪽이 한다(요청 수가 농장 수에 비례하지 않게).
   지점별 기상 · 회차 · 전망 줄은 지점마다 한 번.
 - 쓰기: 농장별 결과 표 세 개(upsert), 계산 상태(done_at · result · error · calc_version, 성공이면 물 계수 곡선 열),
-  줄 정리(삭제). **삭제 조건에는 늘 `farm_id=eq.<그 농장>`이 들어간다**(조건이 비면 예외 — 표 전체를 지우는 일이 없게).
+  줄 정리(삭제). 물그릇 미리보기 표(farm_bowl_lookup)는 upsert 만 하고 지우지 않는다.
+  **삭제 조건에는 늘 `farm_id=eq.<그 농장>`이 들어간다**(조건이 비면 예외 — 표 전체를 지우는 일이 없게).
 - 오류 문구에는 농장 줄 내용이 들어갈 수 있어 부르는 쪽이 짧은 말로 바꿔 쓴다(여기서는 그대로 올린다).
 """
 
@@ -130,6 +131,12 @@ class FarmDb:
             )
         return out
 
+    def bowl_keys(self) -> list[tuple[str, str, float]]:
+        """farm_bowl_lookup 에 있는 줄의 키 — 이번에 올리지 않은 줄(표에만 있는 줄)을 세는 데만 쓴다."""
+        cols = "crop_id,soil_code,zr_m"
+        rows = self._all("farm_bowl_lookup", cols, cols)
+        return [(r["crop_id"], r["soil_code"], float(r["zr_m"])) for r in rows]
+
     # ── 쓰기 ─────────────────────────────────────────────────────────────
     def sync_all(self) -> int:
         """`public.sync_all_farm_seasons()` — 모든 농장의 작기 줄을 한국 오늘 기준으로 만들고 고친다. 처리한 농장 수."""
@@ -150,6 +157,7 @@ class FarmDb:
             "farm_water_outlook": ("farm_id", "target_date"),
             "farm_water_outlook_summary": ("farm_id",),
             "farm_calc_status": ("farm_id",),
+            "farm_bowl_lookup": ("crop_id", "soil_code", "zr_m"),
         }
         rows = list(rows)
         if rows:

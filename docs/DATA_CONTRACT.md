@@ -41,6 +41,13 @@ DB 테이블·컬럼·단위·발표 회차 정의는 CropMon 저장소의 `docs
 - 성공인데 곡선이 없는 경우(작물 공통 · 지금 작기 줄 없음 · 작기 시작 전)는 10칸 모두 null 로 보낸다. 시작일 당일부터 값이 있다.
 - 시설 재배는 따로 나누지 않고 노지와 같은 식으로 쓴다.
 
+## 물그릇 미리보기 표 `farm_bowl_lookup` (계약 v2.7, CropMon PR #241, 결정 0045 — 이 저장소가 씀)
+- 열 `crop_id` · `soil_code` · `zr_m` · `taw_mm` · `raw_mm`, 키 `(crop_id, soil_code, zr_m)`. `updated_at`은 DB 트리거가 채워 보내지 않는다. 읽기는 누구나, 쓰기는 서버 키만(`farm_calc.yml`). 화면은 읽기만 한다.
+- 줄: `apple` · `kimchi_cabbage` · `grape` × `soil_types` 전부 × `zr_m` 0.3 · 0.5 · 0.8 · 1.0 · 1.2 · 1.5, `common` × 흙은 0.5만.
+- 값: 작물 줄은 농장 계산과 같은 함수(`_soil`), `common` 줄은 `soil_water_daily`와 같은 고정 조건. 반올림하지 않는다.
+- 올리기 전 검사: `zr_m`은 위 목록, `taw_mm > 0`, `0 < raw_mm ≤ taw_mm`, `common`은 0.5만(키는 만드는 방식상 겹치지 않음). 걸린 줄만 빼고 알린다.
+- 줄을 지우지 않는다. 표에만 있는 줄은 요약에 개수로 알린다.
+
 ## 시설 재배 공개 조건 `etc_only` (계약 v2.1, CropMon PR #185·결정 0039)
 - `crop_seasons.is_protected = true`(포도 비가림 · 시설가온)는 지붕 아래라 **비를 계산에 넣지 않고**, 공개 조건은 **판정하지 않고 "쓰는 물"(ETc)만** 낸다. 사과 · 고랭지배추는 거짓이라 바뀌지 않는다.
 - 상태 값 `etc_only`: `water_balance_daily.status` · `water_outlook.status` · `water_outlook_summary.status_start`. 판정 순서 `dormant`(작기 밖, Kc ≤ 0) → `etc_only` → 그 밖. `water_outlook`은 지금처럼 `wet` 없음.
