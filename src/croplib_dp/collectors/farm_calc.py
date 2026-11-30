@@ -11,6 +11,9 @@
 `done_at` 은 대기 줄이면 그 농장에서 읽은 requested_at 값(같은 DB 시계, 계산 도중 들어온 요청은 requested_at > done_at 로
 다음 차례에 잡힘), 아니면 이번 실행이 농장 표를 읽기 시작한 시각이다.
 
+농장 계산이 끝나면(계산할 농장이 0곳이어도) 물그릇 미리보기 표 `farm_bowl_lookup` 을 사전 값으로 덮어쓴다
+(이슈 #150, 결정 0045). 이 표를 못 써도 농장 계산 결과 · 종료 코드는 그대로이고, 요약과 `::warning::` 한 줄에 남긴다.
+
 보안: 농장 번호 · 주소 · 좌표 · 관수량은 로그 · 요약 · 결과 파일 · error 에 쓰지 않는다(숫자 세기만).
 """
 
@@ -20,6 +23,7 @@ import argparse
 import datetime as dt
 import math
 import os
+import re
 import sys
 import time
 from collections import defaultdict
@@ -49,9 +53,10 @@ from croplib_dp.core.farm_water import (
 )
 from croplib_dp.core.kc import adjust_crop, stage_climate
 from croplib_dp.core.outlook import fill_from_forecast, pooled_errors
+from croplib_dp.core.soil_water import SOIL_ZR_M, common_soil
 from croplib_dp.core.water_balance import Soil
 from croplib_dp.io.coefficients import load_error_rows
-from croplib_dp.io.contract import check_rows
+from croplib_dp.io.contract import BOWL_ZR_M, check_rows
 from croplib_dp.io.dictionaries import Dictionaries, crop_height, crop_params, read_table
 from croplib_dp.io.farm_db import FarmDb
 
@@ -79,6 +84,9 @@ DAILY_COLS = (
     "calc_version",
 )
 KO_TZ = "Asia/Seoul"
+# 물그릇 미리보기 표에 작물별 줄을 만드는 작물. grape 는 아직 농장에서 고를 수 없지만 1/1 뒤를 위해 넣는다.
+BOWL_CROPS = ("apple", "kimchi_cabbage", "grape")
+BOWL_COMMON = "common"  # 작물 공통: 공개 soil_water_daily 의 고정 조건으로 흙마다 한 줄
 
 
 class FarmError(Exception):
@@ -100,6 +108,13 @@ class FarmCalcResult:
     daily_rows: int = 0
     deleted_rows: int = 0
     synced: int | None = None
+    bowl_rows: int = 0  # 물그릇 표: 계약 검사를 통과한 줄(쓰기 실행이면 올린 줄)
+    bowl_missing: int = 0  # 사전 값이 비거나 틀려 못 만든 줄
+    bowl_bad: int = 0  # 계약 검사에 걸려 올리지 않은 줄
+    bowl_table_only: int | None = None  # 표에 있는데 이번에 올리지 않은 줄(지우지 않음). 안 셌으면 None
+    bowl_error: str = ""  # 표 만들기 · 쓰기 실패. 오류 종류만
+    bowl_count_error: str = ""  # 쓰기는 됐지만 표에만 있는 줄을 못 셈
+    bowl_notes: list[str] = field(default_factory=list)  # 걸린 줄 설명(사전 값만, 농장 정보 없음)
     seconds: float = 0.0
     notes: list[str] = field(default_factory=list)  # 사람이 알아야 할 일(농장 정보 없음)
 
@@ -434,6 +449,98 @@ def clean_up(
         res.deleted_rows += db.delete_outlook(fid) + db.delete_summary(fid)
 
 
+# ── 물그릇 미리보기 표 (farm_bowl_lookup, CropMon 계약 v2.7, 이슈 #150) ────────
+def _common_row_soil(s: dict) -> Soil:
+    return common_soil(float(s["fc"]), float(s["wp"]))
+
+
+def bowl_rows(d: Dictionaries) -> tuple[list[dict], int]:
+    """(표에 넣을 줄, 사전 값이 비거나 틀려 못 만든 줄 수). TAW · RAW 는 여기서 따로 계산하지 않는다:
+    작물 줄은 농장 계산의 `_soil`, 작물 공통 줄은 공개 `soil_water_daily` 의 `common_soil` 을 그대로 부른다
+    (미리보기 값 = 저장 뒤 계산 값)."""
+    rows: list[dict] = []
+    missing = 0
+
+    def add(crop_id: str, soil_code: str, zr: float, make, *args) -> None:
+        nonlocal missing
+        try:
+            soil = make(*args)
+        except (FarmError, KeyError, TypeError, ValueError):
+            missing += 1
+            return
+        rows.append(
+            dict(crop_id=crop_id, soil_code=soil_code, zr_m=zr, taw_mm=soil.taw_mm, raw_mm=soil.raw_mm)
+        )
+
+    for code in sorted(d.soils):
+        for crop_id in BOWL_CROPS:
+            for zr in BOWL_ZR_M:  # 끝의 1.0 은 관수효율(ea): TAW · RAW 에는 들어가지 않는다
+                add(crop_id, code, zr, _soil, d, {"soil_code": code}, crop_id, {"zr_m": zr}, 1.0)
+        add(BOWL_COMMON, code, SOIL_ZR_M, _common_row_soil, d.soils[code])
+    return rows, missing
+
+
+def _error_kind(e: Exception) -> str:
+    """요약에 쓸 오류 종류(와 HTTP 상태 번호). 응답 본문은 옮기지 않는다."""
+    m = re.search(r"HTTP \d{3}", str(e))
+    return type(e).__name__ + (f", {m.group(0)}" if m else "")
+
+
+def update_bowl(db: FarmDb, d: Dictionaries, write: bool, res: FarmCalcResult) -> None:
+    """물그릇 표를 사전 값으로 덮어쓴다(upsert 만, 지우지 않음). 어떤 실패도 밖으로 내보내지 않고
+    res 에 남긴다 — 농장 계산을 막지 않되 조용히 넘기지도 않는다. 시험 실행은 DB 에 손대지 않는다."""
+    try:
+        rows, res.bowl_missing = bowl_rows(d)
+        good: list[dict] = []
+        for r in rows:  # 줄마다 검사해 걸린 줄만 뺀다
+            probs = check_rows("farm_bowl_lookup", [r])
+            if not probs:
+                good.append(r)
+                continue
+            res.bowl_bad += 1
+            if res.bowl_bad <= 3:
+                why = probs[0].split(": ", 1)[-1]
+                res.bowl_notes.append(
+                    f"물그릇 표 검사: {r['crop_id']} · {r['soil_code']} · {r['zr_m']}m — {why}"
+                )
+        res.bowl_rows = len(good)
+        if not write:
+            return
+        db.upsert("farm_bowl_lookup", good)
+    except Exception as e:
+        res.bowl_error = _error_kind(e)
+        return
+    try:
+        sent = {(r["crop_id"], r["soil_code"], float(r["zr_m"])) for r in good}
+        res.bowl_table_only = len(set(db.bowl_keys()) - sent)
+    except Exception as e:
+        res.bowl_count_error = _error_kind(e)
+
+
+def bowl_line(r: FarmCalcResult) -> str:
+    """요약의 물그릇 표 한 줄"""
+    if r.bowl_error:
+        parts = [f"물그릇 표 쓰기 실패({r.bowl_error}) — 농장 계산에는 영향 없음, 다음 실행에 다시 씀"]
+    else:
+        parts = [f"물그릇 표 {r.bowl_rows}줄 {'계산(쓰지 않음)' if r.dry_run else '올림'}"]
+        if r.bowl_table_only is not None:
+            parts.append(f"표에만 있는 줄 {r.bowl_table_only}개")
+        if r.bowl_count_error:
+            parts.append(f"표에만 있는 줄 수를 못 셈({r.bowl_count_error})")
+    parts.append(f"검사에 걸린 줄 {r.bowl_bad}개")
+    if r.bowl_missing:
+        parts.append(f"사전 값 문제로 못 만든 줄 {r.bowl_missing}개")
+    if not r.bowl_error and r.bowl_rows == 0:
+        parts.append("만든 줄이 없음(작물 · 토성 사전 확인)")
+    return " · ".join(parts)
+
+
+def bowl_warning(r: FarmCalcResult) -> str:
+    """사람이 봐야 할 일이 있으면 요약의 그 한 줄, 없으면 빈 글. 종료 코드는 바꾸지 않는다."""
+    problems = (r.bowl_error, r.bowl_count_error, r.bowl_bad, r.bowl_missing, r.bowl_table_only)
+    return bowl_line(r) if any(problems) or r.bowl_rows == 0 else ""
+
+
 # ── 한 번 도는 일 ────────────────────────────────────────────────────────────
 def select_farms(
     farms: list[dict], status: dict[str, dict], ref: dict[str, pd.Timestamp | None], mode: str
@@ -499,6 +606,7 @@ def run(
     res.n_pending = sum(1 for _, p in chosen if p)
     res.n_stale = len(chosen) - res.n_pending
     if not chosen:
+        update_bowl(db, d, write, res)
         res.seconds = time.perf_counter() - t0
         return res
     ids = {f["farm_id"] for f, _ in chosen}
@@ -550,6 +658,7 @@ def run(
             res.n_failed += 1
             if write:
                 _put_status(db, fid, done_at, "failed", f"계산 오류({type(e).__name__})", res)
+    update_bowl(db, d, write, res)  # 농장 계산 뒤에 (회원 저장 계산이 늦어지지 않게)
     res.seconds = time.perf_counter() - t0
     return res
 
@@ -597,8 +706,9 @@ def brief_text(r: FarmCalcResult) -> str:
         + (f" · 계산 상태를 못 씀 {r.n_status_fail}곳" if r.n_status_fail else "")
         + (f" · 작기 줄 정리 {r.synced}곳" if r.synced is not None else "")
         + f" · {r.seconds:.1f}초",
+        bowl_line(r),
     ]
-    lines += [f"* {n}" for n in r.notes]
+    lines += [f"* {n}" for n in r.notes + r.bowl_notes]
     return "\n".join(lines) + "\n"
 
 
@@ -635,6 +745,8 @@ def main(argv: list[str] | None = None) -> int:
     r = run(db, d, mode=a.mode, sync=a.sync, write=not a.dry_run)
     out = write_outputs(r, Path(a.out))
     print(brief_text(r))
+    if warn := bowl_warning(r):  # 실행 화면의 경고 표시(워크플로 명령). 실행 색은 바꾸지 않는다
+        print(f"::warning title=물그릇 표::{warn}")
     print(f"결과 폴더: {out}")
     return 1 if r.failed else 0
 

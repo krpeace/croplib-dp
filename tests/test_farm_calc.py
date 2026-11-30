@@ -62,6 +62,7 @@ class FakeDb:
         )
         self.fetched, self.strs = dict(fetched or {}), strs
         self.daily, self.outlook, self.summary = {}, {}, {}
+        self.bowl = {}  # 물그릇 미리보기 표 (crop_id, soil_code, zr_m)
         self.calls, self.synced, self.hooks = Counter(), 0, {}
         # drip 0.95 = 공개 계산의 관수효율과 같은 값 (설정이 빈 농장이 공개 결과와 같다는 시험의 전제)
         self.methods = [
@@ -118,12 +119,18 @@ class FakeDb:
         self.calls["irrigation_methods"] += 1
         return copy.deepcopy(self.methods)
 
+    def bowl_keys(self):
+        self.calls["bowl_keys"] += 1
+        return sorted(self.bowl)
+
     # 쓰기
     def sync_all(self):
         self.synced += 1
         return len(self.f)
 
     def upsert(self, table, rows):
+        if table == "farm_bowl_lookup":
+            self.calls["bowl_upsert"] += 1
         for r in rows:
             r = dict(r)
             if table == "farm_water_daily":
@@ -132,6 +139,8 @@ class FakeDb:
                 self.outlook[(r["farm_id"], r["target_date"])] = r
             elif table == "farm_water_outlook_summary":
                 self.summary[r["farm_id"]] = r
+            elif table == "farm_bowl_lookup":
+                self.bowl[(r["crop_id"], r["soil_code"], r["zr_m"])] = r
 
     def put_status(self, farm_id, done_at, result, error, calc_version, curve=None):
         self.st.setdefault(farm_id, dict(farm_id=farm_id, requested_at=None, recalc_from=None))

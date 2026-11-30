@@ -20,6 +20,9 @@ SOIL_WATER_STATUS = ("winter", "pool", "ample", "fair", "dry", "very_dry")
 DAILY_RAIN_MAX_MM = 1000
 # 작물계수 범위. 물수지 줄의 kc 와 농장 물 계수 곡선의 꼭짓점이 같이 쓴다.
 KC_RANGE = (0, 1.5)
+# 물그릇 미리보기 표의 뿌리 깊이(m). CropMon DB 검사(farm_bowl_lookup)와 같은 목록이고, 작물 공통은 0.5 만.
+BOWL_ZR_M = (0.3, 0.5, 0.8, 1.0, 1.2, 1.5)
+BOWL_COMMON_ZR_M = 0.5
 
 
 @dataclass(frozen=True)
@@ -360,6 +363,14 @@ SPECS["farm_water_outlook_summary"] = TableSpec(
     enums={"status_start": STATUS},
     key=("farm_id",),
 )
+# 물그릇 미리보기 표 (CropMon 데이터 계약 v2.7, 이슈 #150). updated_at 은 DB 트리거가 채워 보내지 않는다.
+# 열끼리 비교하는 조건(taw > 0, 0 < raw ≤ taw, 작물 공통은 zr 0.5)은 _bowl_problems 가 본다.
+SPECS["farm_bowl_lookup"] = TableSpec(
+    columns=("crop_id", "soil_code", "zr_m", "taw_mm", "raw_mm"),
+    required=("crop_id", "soil_code", "zr_m", "taw_mm", "raw_mm"),
+    enums={"zr_m": BOWL_ZR_M},
+    key=("crop_id", "soil_code", "zr_m"),
+)
 SPECS["soil_water_daily"] = TableSpec(
     columns=(
         "stn_id",
@@ -577,6 +588,22 @@ def _is_missing(v: Any) -> bool:
     return v is None or (isinstance(v, float) and math.isnan(v))
 
 
+def _bowl_problems(r: Mapping[str, Any]) -> list[str]:
+    """farm_bowl_lookup 한 줄의 열끼리 조건. 빈 값은 필수 열 검사가 이미 알린다."""
+    bad: list[str] = []
+    if r.get("crop_id") == "common" and r.get("zr_m") != BOWL_COMMON_ZR_M:
+        bad.append(f"작물 공통은 zr_m={BOWL_COMMON_ZR_M} 만")
+    taw, raw = r.get("taw_mm"), r.get("raw_mm")
+    if _is_missing(taw) or _is_missing(raw):
+        return bad
+    numbers = all(isinstance(v, int | float) and not isinstance(v, bool) for v in (taw, raw))
+    if not (numbers and math.isfinite(taw) and math.isfinite(raw)):
+        bad.append(f"taw_mm={taw!r}, raw_mm={raw!r} (수가 아님)")
+    elif not (taw > 0 and 0 < raw <= taw):
+        bad.append(f"taw_mm={taw}, raw_mm={raw} (taw > 0, 0 < raw ≤ taw)")
+    return bad
+
+
 def check_rows(
     table: str,
     rows: Iterable[Mapping[str, Any]],
@@ -625,6 +652,8 @@ def check_rows(
             hi = taw + 1e-6 if taw is not None else math.inf
             if not (-1e-6 <= v <= hi):
                 bad.append(f"{c}={v} (범위 0~{taw})")
+        if table == "farm_bowl_lookup":
+            bad += _bowl_problems(r)
         k_cols = [c for c in spec.key if c not in ignore] + list(extra)
         k = tuple(r.get(c) for c in k_cols)
         if k_cols and k in seen:
