@@ -31,7 +31,7 @@ import re
 import sys
 import time
 import urllib.parse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -117,6 +117,12 @@ COLLECTOR = "actions"
 SOIL_UPLOAD_DAYS = 14  # 평소 회차에서 올리는 최근 일수 (--soil-backfill 이면 그해 1/1부터 전체)
 OBS_ASOS_RETRY_S = (30, 90)  # 관측만 하는 지점의 ASOS 재시도(모두 3번): 대표 지점의 (30, 90, 180)보다 짧게
 OBS_STAGE_MAX_S = 20 * 60  # 관측만 하는 지점 단계 전체의 시간 상한. 넘으면 남은 지점은 다음 회차로
+# 회차 전체의 시간 상한(이슈 #156, 결정 0046). 새 지점을 시작하기 전에 회차 시작부터 이만큼 지났으면
+# 남은 지점(예보·관측 모두)은 건너뛰고, 끝낸 지점만 평소대로 DB에 쓴다.
+# 워크플로 작업 제한은 130분이라, 올리기·요약·감시에 쓸 40분을 남겨 90분으로 했다.
+# 2026-12-14 17시 회차는 기상청 응답이 느려 97곳이 110분 걸렸고(평소 26~36분),
+# 130분을 넘긴 첫 회차는 받은 값을 하나도 못 썼다.
+SLOT_MAX_S = 90 * 60
 OBS_BACKFILL_MAX = 20  # 소급은 한 번에 관측만 하는 지점 20곳까지 (사용자 확정 2026-11-08)
 OBS_SWITCH = "OBS_ALL_STATIONS"  # Actions 변수: true 일 때만 관측 전 지점(기본 꺼짐)
 RESULTS = (
@@ -517,6 +523,7 @@ class SlotResult:
     retry_budget: RetryBudget = field(default_factory=RetryBudget)
     wb_backfill: bool = False  # water_balance_daily 소급 실행인가(--wb-backfill)
     egress_line: str = ""  # DB에서 내려받은 바이트 한 줄(io/egress, 결정 0031). main 이 채운다
+    slot_skipped: list[str] = field(default_factory=list)  # 회차 시간 상한(SLOT_MAX_S)으로 건너뛴 지점(#156)
 
     @property
     def failed(self) -> bool:
@@ -1234,6 +1241,7 @@ def run_slot(
     obs_all: bool = False,
     soil_prior: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     nonrep_scen: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> SlotResult:
     """한 회차 전체. nonrep_scen: 켜면(NONREP_SCENARIOS=true) 대표 밖 예보 지점에 시드된 계산 조건으로
     3일 전망·물수지를 만든다(꺼져 있으면 시드돼 있어도 무시, 결정 0030).
@@ -1241,8 +1249,11 @@ def run_slot(
     obs_all: 켜면(OBS_ALL_STATIONS=true) 운영 지점 중 예보 지점이 아닌 곳을 "관측만 하는 지점"으로 뒤에
     더하고,
     stations 에 적힌 그런 지점도 관측만 하는 규칙으로 돈다(결정 0026). 꺼져 있으면 예전과 똑같다.
-    soil_prior: 관측만 하는 지점의 창 시작 전날 DB 줄 {(지점, 토성): {dr_mm, dp_mm, filled}} (평소 회차)."""
+    soil_prior: 관측만 하는 지점의 창 시작 전날 DB 줄 {(지점, 토성): {dr_mm, dp_mm, filled}} (평소 회차).
+    progress: 주면 지점 하나를 끝낼 때마다 한 줄을 넘겨 준다(이슈 #156).
+    회차가 SLOT_MAX_S 를 넘기면 남은 지점은 건너뛴다."""
     clock = clock or Clock()
+    t_slot = clock.now()
     issue = pd.Timestamp(issue)
     result = SlotResult(run_name=name, issue=issue)
     D = issue.normalize()
@@ -1256,8 +1267,13 @@ def run_slot(
         result.problems.append("수집 지점이 0곳 — 지점 사전 has_forecast 확인")
     skipped: dict[str, list[str]] = dict(no_input=[], cap=[], prior=[])
     obs_t0 = None
-    for stn_id in ids:
+    for n_done, stn_id in enumerate(ids, start=1):
         st = d.stations[stn_id]
+        if (clock.now() - t_slot).total_seconds() > SLOT_MAX_S:  # 회차 전체 상한(#156)
+            result.slot_skipped.append(stn_id)  # 남은 지점은 다음 회차로
+            continue
+        n_log = len(result.log.entries)
+        t_stn = clock.now()
         if stn_id in obs_set:
             if not has_calc_inputs(st):
                 skipped["no_input"].append(stn_id)
@@ -1275,6 +1291,7 @@ def run_slot(
             if prior_missing:
                 skipped["prior"].append(stn_id)
             result.stations.append(summary)
+            _progress(progress, result, clock, t_slot, t_stn, n_log, n_done, len(ids), stn_id, st, "관측")
             continue
         t_fc = clock.now()
         use_scen = nonrep_scen or is_representative(st)
@@ -1351,9 +1368,55 @@ def run_slot(
         result.stations.append(summary)
         result.fc_seconds += (clock.now() - t_fc).total_seconds()
         result.fc_n += 1
+        _progress(progress, result, clock, t_slot, t_stn, n_log, n_done, len(ids), stn_id, st, "예보")
     if obs_set:
         _obs_warnings(d, result, skipped, prev - dt.timedelta(days=SOIL_UPLOAD_DAYS))
+    if result.slot_skipped:
+        names = {k: str(v.get("name_ko") or "") for k, v in d.stations.items()}
+        # 알림 칸(brief)이 앞 5개 경고만 보여 주므로 맨 앞에 둔다
+        result.warnings.insert(
+            0,
+            f"회차 시간 상한({SLOT_MAX_S // 60}분)을 넘어 {len(result.slot_skipped)}곳을 건너뜀 — "
+            f"{named(result.slot_skipped, names)}: 끝낸 지점만 DB에 씀, 다음 회차가 이어서 받음",
+        )
     return result
+
+
+def print_progress(line: str) -> None:
+    """진행 로그를 표준출력으로 바로 내보낸다.
+    워크플로가 표준오류(stderr)는 끝나야 보여 주므로 표준출력을 쓴다."""
+    print(line, flush=True)
+
+
+def _progress(
+    emit: Callable[[str], None] | None,
+    result: SlotResult,
+    clock: Clock,
+    t_slot: pd.Timestamp,
+    t_stn: pd.Timestamp,
+    n_log: int,
+    n_done: int,
+    n_all: int,
+    stn_id: str,
+    st: Mapping[str, Any],
+    kind: str,
+) -> None:
+    """지점 하나를 끝낼 때의 한 줄(이슈 #156). 어느 요청이 느린지 알 수 있게
+    이 지점의 요청 수·합계·가장 긴 시간을 적는다. 키·응답 원문은 쓰지 않는다."""
+    if emit is None:
+        return
+    mine = result.log.entries[n_log:]
+    fcst = sum(1 for e in mine if e["kind"] == "fcst")
+    asos = sum(1 for e in mine if e["kind"] == "asos")
+    times = [float(e["elapsed_s"]) for e in mine if e.get("elapsed_s") is not None]
+    now = clock.now()
+    this_s = _duration((now - t_stn).total_seconds())
+    total_s = _duration((now - t_slot).total_seconds())
+    emit(
+        f"[진행] {n_done}/{n_all} {stn_id} {st.get('name_ko') or ''} {kind} · "
+        f"이 지점 {this_s} · 누적 {total_s} · 요청 예보 {fcst}번·ASOS {asos}번 "
+        f"(응답 합계 {sum(times):.0f}초, 가장 긴 {max(times, default=0):.0f}초)"
+    )
 
 
 # ── 파일로 남기기 ───────────────────────────────────────────────────────
@@ -1425,6 +1488,8 @@ def timing_text(r: SlotResult) -> str:
     b = r.retry_budget
     if b.retries:
         line += f" · 지연 재시도 {b.retries}번 (대기·요청 {b.spent_s:.0f}초)"
+    if r.slot_skipped:
+        line += f" · 상한으로 건너뜀 {len(r.slot_skipped)}곳"
     if b.skipped:
         line += (
             f"\n지연 재시도 상한({b.limit_s:.0f}초) 도달: "
@@ -1825,6 +1890,7 @@ def main(argv: list[str] | None = None) -> int:
         obs_all=obs_all,
         soil_prior=soil_prior,
         nonrep_scen=nonrep_on,
+        progress=print_progress,
     )
     _write_or_check(r, d, base, svc, write)
     r.egress_line = egress.summary_line()  # 올리기 응답까지 센 뒤(결정 0031)
