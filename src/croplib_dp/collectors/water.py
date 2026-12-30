@@ -123,6 +123,13 @@ OBS_STAGE_MAX_S = 20 * 60  # 관측만 하는 지점 단계 전체의 시간 상
 # 2026-12-14 17시 회차는 기상청 응답이 느려 97곳이 110분 걸렸고(평소 26~36분),
 # 130분을 넘긴 첫 회차는 받은 값을 하나도 못 썼다.
 SLOT_MAX_S = 90 * 60
+# 워크플로는 첫 실행이 실패하면 5분 뒤 같은 작업 안에서 한 번 더 돌린다.
+# 다시 실행은 첫 실행 시작부터 이 시간까지만 새 지점을 시작한다(이슈 #159, 결정 0047).
+# 없으면 90분 + 5분 + 90분으로 작업 제한 130분을 넘겨 취소되고,
+# 다시 실행에서 받은 값은 쓰기 전에 버려진다(2026-12-30 세 번).
+JOB_MAX_S = 110 * 60
+JOB_LIMIT_S = 130 * 60  # 워크플로 timeout-minutes. 이보다 오래된 시작 기록은 다른 작업의 것이라 쓰지 않는다
+START_FILE = ".first_start.json"  # 결과 폴더에 남기는 첫 실행 시작 시각
 OBS_BACKFILL_MAX = 20  # 소급은 한 번에 관측만 하는 지점 20곳까지 (사용자 확정 2026-11-08)
 OBS_SWITCH = "OBS_ALL_STATIONS"  # Actions 변수: true 일 때만 관측 전 지점(기본 꺼짐)
 RESULTS = (
@@ -1242,6 +1249,7 @@ def run_slot(
     soil_prior: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     nonrep_scen: bool = False,
     progress: Callable[[str], None] | None = None,
+    max_s: float | None = None,
 ) -> SlotResult:
     """한 회차 전체. nonrep_scen: 켜면(NONREP_SCENARIOS=true) 대표 밖 예보 지점에 시드된 계산 조건으로
     3일 전망·물수지를 만든다(꺼져 있으면 시드돼 있어도 무시, 결정 0030).
@@ -1251,7 +1259,8 @@ def run_slot(
     stations 에 적힌 그런 지점도 관측만 하는 규칙으로 돈다(결정 0026). 꺼져 있으면 예전과 똑같다.
     soil_prior: 관측만 하는 지점의 창 시작 전날 DB 줄 {(지점, 토성): {dr_mm, dp_mm, filled}} (평소 회차).
     progress: 주면 지점 하나를 끝낼 때마다 한 줄을 넘겨 준다(이슈 #156).
-    회차가 SLOT_MAX_S 를 넘기면 남은 지점은 건너뛴다."""
+    회차가 max_s(없으면 SLOT_MAX_S)를 넘기면 남은 지점은 건너뛴다."""
+    limit_s = SLOT_MAX_S if max_s is None else max_s
     clock = clock or Clock()
     t_slot = clock.now()
     issue = pd.Timestamp(issue)
@@ -1269,7 +1278,7 @@ def run_slot(
     obs_t0 = None
     for n_done, stn_id in enumerate(ids, start=1):
         st = d.stations[stn_id]
-        if (clock.now() - t_slot).total_seconds() > SLOT_MAX_S:  # 회차 전체 상한(#156)
+        if (clock.now() - t_slot).total_seconds() > limit_s:  # 회차 전체 상한(#156)
             result.slot_skipped.append(stn_id)  # 남은 지점은 다음 회차로
             continue
         n_log = len(result.log.entries)
@@ -1376,7 +1385,7 @@ def run_slot(
         # 알림 칸(brief)이 앞 5개 경고만 보여 주므로 맨 앞에 둔다
         result.warnings.insert(
             0,
-            f"회차 시간 상한({SLOT_MAX_S // 60}분)을 넘어 {len(result.slot_skipped)}곳을 건너뜀 — "
+            f"회차 시간 상한({int(limit_s // 60)}분)을 넘어 {len(result.slot_skipped)}곳을 건너뜀 — "
             f"{named(result.slot_skipped, names)}: 끝낸 지점만 DB에 씀, 다음 회차가 이어서 받음",
         )
     return result
@@ -1734,9 +1743,15 @@ def forecast_stations(d: Dictionaries) -> list[str]:
     return [s for s in collect_stations(d) if forecast_ready(d.stations[s])]
 
 
+# 다시 돌 때의 순서(작은 것 먼저). 이 회차 기록이 없는 지점이 0
+RERUN_ORDER = {"실패": 1, "백업: 직전 발표": 2, "백업: S3": 2, "지연 수집": 3}
+
+
 def pending_forecast_stations(base: str, key: str, d: Dictionaries, issue: Any, http=rest_get) -> list[str]:
     """이 회차에서 아직 '정시 성공'이 아닌 예보 지점(실패·지연·백업·기록 없음). 재실행은 이 지점만 다시 돈다
-    (사용자 확정 2026-11-09, 결정 0029 ③): 지점 하나가 실패해도 예보 지점 전부를 다시 돌지 않는다."""
+    (사용자 확정 2026-11-09, 결정 0029 ③): 지점 하나가 실패해도 예보 지점 전부를 다시 돌지 않는다.
+    순서는 급한 것부터(RERUN_ORDER): 이미 「지연 수집」으로 받은 지점이 앞을 막으면 느린 날 상한에 걸려
+    뒤쪽 지점은 한 번도 차례가 오지 않는다(이슈 #159, 결정 0047)."""
     stations = forecast_stations(d)
     if not stations:
         return []
@@ -1744,8 +1759,24 @@ def pending_forecast_stations(base: str, key: str, d: Dictionaries, issue: Any, 
     rows = read_table(
         base, key, "forecast_runs", http, f"select=stn_id,result&run_at=eq.{run_at}&collector=eq.{COLLECTOR}"
     )
-    ok = {str(r["stn_id"]) for r in rows if r["result"] == "정시 성공"}
-    return [s for s in stations if s not in ok]
+    result = {str(r["stn_id"]): r["result"] for r in rows}
+    pending = [s for s in stations if result.get(s) != "정시 성공"]
+    return sorted(pending, key=lambda s: RERUN_ORDER.get(result.get(s), 0))  # 같은 순위는 원래 순서 그대로
+
+
+def slot_limit_s(out_dir: Path, issue: Any, clock: Clock) -> float:
+    """이번 실행이 새 지점을 시작할 수 있는 시간(초). 첫 실행이면 시작 시각을 결과 폴더에 남기고 SLOT_MAX_S.
+    같은 작업의 다시 실행이면 첫 실행 시작부터 JOB_MAX_S 까지 남은 시간(0 이하면 남은 시간이 없음).
+    기록이 다른 회차 것이거나 JOB_LIMIT_S 보다 오래됐으면 첫 실행으로 본다."""
+    path, now, slot = out_dir / START_FILE, clock.now(), _iso(issue)
+    if path.exists():
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        elapsed = (now - pd.Timestamp(rec["started"])).total_seconds()
+        if rec["slot"] == slot and 0 <= elapsed <= JOB_LIMIT_S:
+            return min(SLOT_MAX_S, JOB_MAX_S - elapsed)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"slot": slot, "started": f"{now:%Y-%m-%d %H:%M:%S}"}), encoding="utf-8")
+    return SLOT_MAX_S
 
 
 def _env(name: str) -> str:
@@ -1867,6 +1898,20 @@ def main(argv: list[str] | None = None) -> int:
                 f"이미 정시 성공한 {len(ready) - len(pending)}곳은 건너뜀"
             )
             stations = pending + (observation_only_stations(d) if obs_all else [])
+        elif stations is None and pending and pending != ready:  # 전부 미완료여도 못 받은 지점부터
+            print(
+                f"{name} {issue:%Y-%m-%d %H:%M} 회차: 아직 받지 못한 지점부터 다시 돕니다 — "
+                f"{', '.join(pending[:10])}{' …' if len(pending) > 10 else ''}"
+            )
+            stations = pending + (observation_only_stations(d) if obs_all else [])
+    # 워크플로 실행(--event)만: 같은 작업의 다시 실행이 작업 제한을 넘기지 않게 한다
+    max_s = SLOT_MAX_S if a.event is None else slot_limit_s(Path(a.out), issue, clock)
+    if max_s <= 0:
+        print(
+            f"{name} {issue:%Y-%m-%d %H:%M} 회차: 작업 제한까지 남은 시간이 없어 다시 돌지 않습니다. "
+            "못 받은 지점은 다음 실행이 이어서 받습니다."
+        )
+        return 1
     soil_prior = None
     if (
         obs_all and not soil_backfill
@@ -1891,6 +1936,7 @@ def main(argv: list[str] | None = None) -> int:
         soil_prior=soil_prior,
         nonrep_scen=nonrep_on,
         progress=print_progress,
+        max_s=max_s,
     )
     _write_or_check(r, d, base, svc, write)
     r.egress_line = egress.summary_line()  # 올리기 응답까지 센 뒤(결정 0031)

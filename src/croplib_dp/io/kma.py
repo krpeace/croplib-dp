@@ -21,6 +21,7 @@ ASOS_URL = "http://apis.data.go.kr/1360000/AsosDalyInfoService/getWthrDataList"
 NUM_ROWS = 1000  # 단기예보 한 쪽 행 수 (발표당 약 800~1,100행 → 1~2쪽)
 ASOS_ROWS = 400  # ASOS 한 쪽 행 수 (작기 한 해치가 한 쪽에 들어감)
 TIMEOUT_S = 30
+CONNECT_TIMEOUT_S = 5  # 연결이 붙기를 기다리는 시간. 붙을 때는 1~2초면 붙는다(이슈 #159, 결정 0047)
 FATAL_CODES = {"10", "11", "12", "20", "21", "30", "31", "32", "33"}  # 요청·인증 오류
 NODATA_CODES = {"03"}  # 자료 없음 (발표 직후, 어제 관측이 아직 안 나옴)
 
@@ -28,9 +29,16 @@ Http = Callable[[str, float], tuple[int, bytes]]
 
 
 def http_get(url: str, timeout: float = TIMEOUT_S) -> tuple[int, bytes]:
+    """timeout: 응답을 기다리는 시간. 연결은 CONNECT_TIMEOUT_S 까지만 기다리고,
+    연결 시간 초과면 바로 한 번 더 붙어 본다. 그래도 안 되면 부르는 쪽의 재시도가 맡는다.
+    응답 시간 초과는 여기서 되풀이하지 않는다."""
     import requests
 
-    r = requests.get(url, timeout=timeout)
+    limits = (min(CONNECT_TIMEOUT_S, timeout), timeout)
+    try:
+        r = requests.get(url, timeout=limits)
+    except requests.exceptions.ConnectTimeout:
+        r = requests.get(url, timeout=limits)
     return r.status_code, r.content
 
 
